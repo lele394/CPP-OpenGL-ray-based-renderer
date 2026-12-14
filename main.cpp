@@ -8,6 +8,7 @@
 #include <sstream>
 #include <vector>
 #include <random>
+#include <cstdlib>
 
 // Screen size
 const int WIDTH = 1280, HEIGHT = 720;
@@ -43,6 +44,60 @@ void markChunkDirty(int cx, int cy, int cz, uint32_t flags = CHUNK_FLAGS_ALL_DIR
 }
 
 
+// ===== settings.yaml =====
+// Minimal "key: value" config (no external dep). Lines starting with '#' or
+// blank lines are ignored; unknown keys are ignored.
+struct Settings {
+    bool octreeTraversal = false; // raymarch uses the octree instead of naive DDA
+    bool debugCompare = false;    // RENDER_DEBUG 2: flag octree/naive mismatches
+};
+
+static std::string trimStr(const std::string& s) {
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return "";
+    size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+static bool parseBool(const std::string& v) {
+    return v == "true" || v == "True" || v == "TRUE" || v == "1" || v == "yes" || v == "on";
+}
+
+static Settings loadSettings(const std::string& path) {
+    Settings s;
+    std::ifstream f(path);
+    if (!f.is_open()) return s; // caller decides whether to warn
+    std::string line;
+    while (std::getline(f, line)) {
+        size_t hash = line.find('#');
+        if (hash != std::string::npos) line = line.substr(0, hash);
+        size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string key = trimStr(line.substr(0, colon));
+        std::string val = trimStr(line.substr(colon + 1));
+        if (key == "octree_traversal") s.octreeTraversal = parseBool(val);
+        else if (key == "debug_compare") s.debugCompare = parseBool(val);
+    }
+    return s;
+}
+// ===== ! settings.yaml =====
+
+
+// Dump the current framebuffer to a PPM (no image lib needed). Called after
+// glDrawArrays, before the swap. Used to verify octree == naive DDA output.
+static void saveScreenshotPPM(const char* path, int width, int height) {
+    std::vector<unsigned char> pixels((size_t)width * height * 3);
+    glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+    std::ofstream out(path, std::ios::binary);
+    out << "P6\n" << width << " " << height << "\n255\n";
+    // glReadPixels is bottom-up, PPM is top-down -> flip rows
+    for (int y = height - 1; y >= 0; --y)
+        out.write(reinterpret_cast<const char*>(pixels.data() + (size_t)y * width * 3), (std::streamsize)width * 3);
+    out.close();
+    std::cout << "screenshot saved: " << path << "\r" << std::flush;
+}
+
+
 
 // Setup random number generator
 // I just randomize the data I load lol <= I don't do that anymore
@@ -64,9 +119,15 @@ GLuint compile_shader(const char* src, GLenum type) {
     GLuint shader = glCreateShader(type);
     glShaderSource(shader, 1, &src, NULL);
     glCompileShader(shader);
-    char log[512];
-    glGetShaderInfoLog(shader, 512, NULL, log);
-    std::cerr << log << std::endl;
+    GLint ok = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    char log[4096];
+    glGetShaderInfoLog(shader, sizeof(log), NULL, log);
+    if (log[0] != '\0') std::cerr << log << std::endl;
+    if (!ok) {
+        std::cerr << "Shader compilation failed -- aborting.\n";
+        exit(-1);
+    }
     return shader;
 }
 
@@ -132,6 +193,15 @@ GLuint create_program(const char* vsrc, const char* fsrc) {
     glLinkProgram(prog);
     glDeleteShader(vert);
     glDeleteShader(frag);
+    GLint ok = GL_FALSE;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    char log[4096];
+    glGetProgramInfoLog(prog, sizeof(log), NULL, log);
+    if (log[0] != '\0') std::cerr << log << std::endl;
+    if (!ok) {
+        std::cerr << "Program link failed -- aborting.\n";
+        exit(-1);
+    }
     return prog;
 }
 
@@ -176,6 +246,21 @@ bool filled = false;
 
 
 int main() {
+    // settings.yaml lives next to the binary (build/) or in the repo root
+    Settings settings;
+    {
+        std::ifstream probe("settings.yaml");
+        if (probe.is_open()) {
+            settings = loadSettings("settings.yaml");
+        } else {
+            probe.open("../settings.yaml");
+            if (probe.is_open()) settings = loadSettings("../settings.yaml");
+            else std::cerr << "[settings] settings.yaml not found, using defaults\n";
+        }
+    }
+    std::cout << "settings: octree_traversal=" << (settings.octreeTraversal ? "true" : "false")
+              << " debug_compare=" << (settings.debugCompare ? "true" : "false") << std::endl;
+
     glfwInit();
     GLFWwindow* win = glfwCreateWindow(WIDTH, HEIGHT, "ShaderDemo", NULL, NULL);
     glfwMakeContextCurrent(win);
@@ -206,9 +291,12 @@ int main() {
     GLint worldDimLoc = glGetUniformLocation(shader, "worldDim");
 
     // Visual debug cycler
-    int RENDER_DEBUG = 0;
+    int RENDER_DEBUG = settings.debugCompare ? 2 : 0;
     GLint RENDER_DEBUGLoc = glGetUniformLocation(shader, "RENDER_DEBUG");
     glUniform1i(RENDER_DEBUGLoc, RENDER_DEBUG);
+
+    GLint locUseOctree = glGetUniformLocation(shader, "uUseOctree");
+    glUniform1i(locUseOctree, settings.octreeTraversal ? 1 : 0);
 
     glUseProgram(shader); // needed to start assigning values
     glUniform1i(chunkSizeLoc, CHUNK_SIZE);
@@ -222,7 +310,17 @@ int main() {
 
     glm::vec3 camPos(-58.6984, 123.135, -19.7525);
     glm::vec2 camRot(0.561, 2.151);
+    // SVO_FREEZE_CAM=1 ignores mouse/keyboard camera motion (deterministic
+    // headless tests; the cursor otherwise rotates the camera per-run).
+    const bool camFrozen = getenv("SVO_FREEZE_CAM") != nullptr;
     double lastTime = glfwGetTime();
+
+    // Screenshot support: P key saves build/screenshot.ppm; AUTO_SHOT=***
+    // captures once at frame 30 (handy for headless equivalence testing).
+    int frameCount = 0;
+    bool screenshotPending = false;
+    const char* autoShotEnv = getenv("AUTO_SHOT");
+    bool autoShot = autoShotEnv && autoShotEnv[0] == '1';
 
     // Mouse stuff
     double lastX = WIDTH / 2.0;
@@ -261,6 +359,7 @@ int main() {
     size_t total_octree_size = TOTAL_CHUNKS * per_chunk_octree_size;
 
     glBufferData(GL_SHADER_STORAGE_BUFFER, total_octree_size, nullptr, GL_DYNAMIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, octreeSSBO); // raymarcher reads it (binding 1)
 
     // ===== Chunk dirty flags (SSBO binding = 2) =====
     // Start with every chunk fully dirty so the first dispatch generates everything.
@@ -368,8 +467,10 @@ int main() {
         lastX = xpos;
         lastY = ypos;
     
-        camRot.y += xoffset * mouse_sensitivity; // Yaw
-        camRot.x += yoffset * mouse_sensitivity; // Pitch
+        if (!camFrozen) {
+            camRot.y += xoffset * mouse_sensitivity; // Yaw
+            camRot.x += yoffset * mouse_sensitivity; // Pitch
+        }
 
         camRot.y = fmod(camRot.y, glm::two_pi<float>());
         if (camRot.y < 0.0f) {
@@ -402,7 +503,7 @@ int main() {
         if (glfwGetKey(win, GLFW_KEY_E) == GLFW_PRESS) move += glm::vec3 (0, 1, 0);
         if (glfwGetKey(win, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS) speed_multiplier = 7.0f;
         if (glfwGetKey(win, GLFW_KEY_Q) == GLFW_PRESS) move -= glm::vec3 (0, 1, 0);
-        if (glm::length(move) > 0) camPos += glm::normalize(move) * cam_speed * dt * speed_multiplier;
+        if (!camFrozen && glm::length(move) > 0) camPos += glm::normalize(move) * cam_speed * dt * speed_multiplier;
 
         if (glfwGetKey(win, GLFW_KEY_UP) == GLFW_PRESS){ 
             RENDER_DEBUG = 0;
@@ -410,6 +511,23 @@ int main() {
         if (glfwGetKey(win, GLFW_KEY_DOWN) == GLFW_PRESS){ 
             RENDER_DEBUG = 1;
         }
+        // M cycles debug modes: 0 = normal, 1 = step count, 2 = octree vs naive mismatch
+        static int mWasDown = 0;
+        int mDown = (glfwGetKey(win, GLFW_KEY_M) == GLFW_PRESS);
+        if (mDown && !mWasDown) {
+            RENDER_DEBUG = (RENDER_DEBUG + 1) % 3;
+            std::cout << "RENDER_DEBUG=" << RENDER_DEBUG
+                      << (RENDER_DEBUG == 2 ? " (magenta = octree/naive mismatch)" : "") << "\r" << std::flush;
+        }
+        mWasDown = mDown;
+
+        // P saves a framebuffer screenshot (PPM)
+        static int pWasDown = 0;
+        int pDown = (glfwGetKey(win, GLFW_KEY_P) == GLFW_PRESS);
+        if (pDown && !pWasDown) screenshotPending = true;
+        pWasDown = pDown;
+        if (autoShot && frameCount == 30) screenshotPending = true;
+        ++frameCount;
 
         if (glfwGetKey(win, GLFW_KEY_ESCAPE) == GLFW_PRESS) return 0; // quit
 
@@ -429,6 +547,11 @@ int main() {
         glUniform1i(RENDER_DEBUGLoc, RENDER_DEBUG);
         glUniform1f(locFOV, 60.0f);
         glDrawArrays(GL_TRIANGLES, 0, 6);
+
+        if (screenshotPending) {
+            saveScreenshotPPM("screenshot.ppm", WIDTH, HEIGHT);
+            screenshotPending = false;
+        }
 
 
 

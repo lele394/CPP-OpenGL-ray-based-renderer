@@ -11,6 +11,7 @@ uniform int chunkSize;
 uniform ivec3 worldDim;
 
 uniform int RENDER_DEBUG;
+uniform int uUseOctree; // 1 = octree-accelerated traversal (settings.yaml), 0 = naive DDA
 
 struct Voxel {
     uint material;
@@ -18,6 +19,17 @@ struct Voxel {
 
 layout(std430, binding = 0) buffer VoxelData {
     Voxel voxels[];
+};
+
+// Octree node encoding (written by build_octree.glsl):
+//   bits 0-3 : most-frequent material (0 = air)
+//   bit  16  : node contains at least one non-air cell
+//   bit  17  : node is fully air
+//   bit  18  : node is uniform (all cells share one material)
+// Layout: per chunk, level-major BFS; level d has (2^d)^3 nodes ordered
+// z-outermost / y / x-innermost. Level d offset within a chunk = (8^d - 1) / 7.
+layout(std430, binding = 1) buffer OctreeData {
+    uint octreeNodes[];
 };
 
 const ivec3 CHUNK_SIZE = ivec3(32, 32, 32);
@@ -253,6 +265,205 @@ bool raymarch(vec3 ro, vec3 rd, out vec3 accumulatedColor, out float transparenc
 
 
 
+// Ray/AABB slab entry t (negative when ro is inside the box).
+// Only called for boxes the ray is known to intersect.
+float slabTNear(vec3 ro, vec3 rd, vec3 mn, vec3 mx) {
+    float t = -1e30;
+    if (rd.x > 0.0) t = max(t, (mn.x - ro.x) / rd.x);
+    else if (rd.x < 0.0) t = max(t, (mx.x - ro.x) / rd.x);
+    if (rd.y > 0.0) t = max(t, (mn.y - ro.y) / rd.y);
+    else if (rd.y < 0.0) t = max(t, (mx.y - ro.y) / rd.y);
+    if (rd.z > 0.0) t = max(t, (mn.z - ro.z) / rd.z);
+    else if (rd.z < 0.0) t = max(t, (mx.z - ro.z) / rd.z);
+    return t;
+}
+
+
+
+
+// Octree-accelerated traversal. Semantically mirrors raymarch(): the same
+// cells produce the same hits. Differences are only where the octree lets us
+// skip work: fully-air nodes are jumped in one shot, uniform opaque nodes are
+// hit at their entry cell. Water/mixed nodes fall back to per-cell stepping.
+bool raymarchOctree(vec3 ro, vec3 rd, out vec3 accumulatedColor, out float transparency, out uint steps, out vec3 impactPosition) {
+    vec3 pos = floor(ro);
+    float tNear, tFar;
+    vec3 boxMin = vec3(0);
+    vec3 boxMax = vec3(worldDim * chunkSize);
+
+    if (!intersectAABB(ro, rd, boxMin, boxMax, tNear, tFar)) {
+        accumulatedColor = vec3(0.0);
+        transparency = 1.0;
+        steps = 0;
+        impactPosition = pos;
+        return false;
+    }
+
+    float tStart = max(tNear, 0.0);
+    vec3 roStart = ro + rd * tStart;
+    pos = floor(roStart);
+    vec3 step = sign(rd);
+    vec3 deltaDist = abs(1.0 / rd);
+
+    vec3 sideDist;
+    sideDist.x = (rd.x > 0.0)
+        ? (pos.x + 1.0 - ro.x) * deltaDist.x
+        : (ro.x - pos.x) * deltaDist.x;
+    sideDist.y = (rd.y > 0.0)
+        ? (pos.y + 1.0 - ro.y) * deltaDist.y
+        : (ro.y - pos.y) * deltaDist.y;
+    sideDist.z = (rd.z > 0.0)
+        ? (pos.z + 1.0 - ro.z) * deltaDist.z
+        : (ro.z - pos.z) * deltaDist.z;
+
+    accumulatedColor = vec3(0.0);
+    transparency = 1.0;
+
+    float last_t = tStart;
+    float jumpT = 0.0; // t of the last air-node jump exit (re-bases the travel clock)
+
+    // Octree geometry: levels = log2(chunkSize) (integer-safe), nodes per
+    // chunk = full octree size = (8^(levels+1) - 1) / 7.
+    int levels = 0;
+    for (int s = chunkSize; s > 1; s >>= 1) levels++;
+    int nodesPerChunk = 0, atLevel = 1;
+    for (int l = 0; l <= levels; ++l) { nodesPerChunk += atLevel; atLevel *= 8; }
+
+    ivec3 worldSize = worldDim * chunkSize;
+
+    for (int i = 0; i < MAX_STEPS; ++i) {
+        ivec3 ipos = ivec3(pos);
+        float t = min(min(sideDist.x, sideDist.y), sideDist.z);
+
+        bool jumped = false;
+        bool inWorld = all(greaterThanEqual(ipos, ivec3(0))) && all(lessThan(ipos, worldSize));
+
+        if (inWorld) {
+            ivec3 chunkCoord = ivec3(
+                floor_div(ipos.x, chunkSize),
+                floor_div(ipos.y, chunkSize),
+                floor_div(ipos.z, chunkSize));
+            ivec3 local = ipos - chunkCoord * chunkSize;
+            int chunkIndex = chunkCoord.z * worldDim.y * worldDim.x + chunkCoord.y * worldDim.x + chunkCoord.x;
+            int base = chunkIndex * nodesPerChunk;
+
+            // Descend root -> leaf, skipping/jumping as the node encoding allows.
+            int size = chunkSize;      // edge length of the current node
+            int levelOffset = 0;       // offset of current level within the chunk
+            int perAxis = 1;           // nodes per axis at the current level
+            int nodeIdx = base;        // root node
+            bool acted = false;
+
+            for (int d = 0; d <= levels && !acted; ++d) {
+                uint node = octreeNodes[nodeIdx];
+                bool isAir = ((node >> 17u) & 1u) != 0u;
+                bool isUniform = ((node >> 18u) & 1u) != 0u;
+                uint mat = node & 0xFu;
+
+                if (isAir) {
+                    if (size > 1) {
+                        // Jump past this node's AABB in one shot: advance to the
+                        // first face the ray crosses, then rebuild the DDA state.
+                        vec3 mn = vec3(chunkCoord) * float(chunkSize) + vec3(local / size) * float(size);
+                        vec3 mx = mn + float(size);
+                        float tExit = 1e30;
+                        if (rd.x > 0.0) tExit = min(tExit, (mx.x - ro.x) / rd.x);
+                        else if (rd.x < 0.0) tExit = min(tExit, (mn.x - ro.x) / rd.x);
+                        if (rd.y > 0.0) tExit = min(tExit, (mx.y - ro.y) / rd.y);
+                        else if (rd.y < 0.0) tExit = min(tExit, (mn.y - ro.y) / rd.y);
+                        if (rd.z > 0.0) tExit = min(tExit, (mx.z - ro.z) / rd.z);
+                        else if (rd.z < 0.0) tExit = min(tExit, (mn.z - ro.z) / rd.z);
+
+                        pos = floor(ro + rd * (tExit + 0.0001));
+                        // Re-base the travel clock: the ray enters the first cell
+                        // after the jump at tExit, so water travel computed as
+                        // (t - last_t) stays exact instead of spanning the jump.
+                        jumpT = tExit;
+                        sideDist.x = (rd.x > 0.0) ? (pos.x + 1.0 - ro.x) * deltaDist.x : (ro.x - pos.x) * deltaDist.x;
+                        sideDist.y = (rd.y > 0.0) ? (pos.y + 1.0 - ro.y) * deltaDist.y : (ro.y - pos.y) * deltaDist.y;
+                        sideDist.z = (rd.z > 0.0) ? (pos.z + 1.0 - ro.z) * deltaDist.z : (ro.z - pos.z) * deltaDist.z;
+                        jumped = true;
+                    }
+                    acted = true; // air holds nothing: leaf air falls through to the normal step
+                } else if (isUniform && mat >= 1u && mat <= 3u) {
+                    // Uniform opaque node: the ray must hit its entry cell.
+                    vec3 mn = vec3(chunkCoord) * float(chunkSize) + vec3(local / size) * float(size);
+                    vec3 mx = mn + float(size);
+                    float tEntry = max(slabTNear(ro, rd, mn, mx), tStart);
+                    vec3 entryPos = floor(ro + rd * (tEntry + 0.0001));
+                    Material m = getVoxelMaterial(mat);
+                    accumulatedColor += transparency * m.color;
+                    transparency = 0.0;
+                    steps = i;
+                    impactPosition = entryPos;
+                    return true;
+                } else if (size == 1) {
+                    // Leaf: exact per-cell check, identical math to raymarch().
+                    Material m = getVoxelMaterial(mat);
+                    float opacity = m.opacity;
+                    vec3 col = m.color;
+
+                    if (opacity >= 0.99) {
+                        accumulatedColor += transparency * col;
+                        transparency = 0.0;
+                        steps = i;
+                        impactPosition = pos;
+                        return true;
+                    }
+
+                    float travel = t - last_t;
+                    float localOpacity = 1.0 - pow(1.0 - opacity, travel);
+                    accumulatedColor += transparency * col * localOpacity;
+                    transparency *= (1.0 - localOpacity);
+
+                    if (transparency < 0.01) {
+                        steps = i;
+                        impactPosition = pos;
+                        return true;
+                    }
+                    acted = true;
+                } else {
+                    // Descend to the child containing this cell.
+                    int childSize = size / 2;
+                    ivec3 cc = local / childSize; // child coords, per axis
+                    int pa2 = perAxis * 2;
+                    nodeIdx = base + levelOffset + perAxis * perAxis * perAxis
+                            + cc.z * pa2 * pa2 + cc.y * pa2 + cc.x;
+                    levelOffset += perAxis * perAxis * perAxis;
+                    perAxis = pa2;
+                    size = childSize;
+                }
+            }
+        }
+
+        if (!jumped) {
+            if (sideDist.x < sideDist.y && sideDist.x < sideDist.z) {
+                pos.x += step.x;
+                sideDist.x += deltaDist.x;
+            } else if (sideDist.y < sideDist.z) {
+                pos.y += step.y;
+                sideDist.y += deltaDist.y;
+            } else {
+                pos.z += step.z;
+                sideDist.z += deltaDist.z;
+            }
+        }
+
+        last_t = jumped ? jumpT : t;
+
+        if (t > tFar) {
+            steps = i;
+            impactPosition = pos;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+
+
+
 // hashing function
 float hash(float n) {
     return fract(sin(n) * 43758.5453123);
@@ -278,7 +489,28 @@ void main() {
     vec3 impactPosition;
     float transparency;
     uint steps;
-    raymarch(ro, rd, color, transparency, steps, impactPosition);
+
+    if (RENDER_DEBUG == 2) {
+        // Debug: run both paths; magenta = octree path disagrees with naive DDA.
+        vec3 cNaive, cOct;
+        float trN, trO;
+        uint sN, sO;
+        vec3 ipN, ipO;
+        raymarchOctree(ro, rd, cOct, trO, sO, ipO);
+        raymarch(ro, rd, cNaive, trN, sN, ipN);
+        float diff = max(max(abs(cNaive.r - cOct.r), abs(cNaive.g - cOct.g)),
+                        max(abs(cNaive.b - cOct.b), abs(trN - trO)));
+        if (diff > 0.05) {
+            finalColor = vec4(1.0, 0.0, 1.0, 1.0); // mismatch
+            return;
+        }
+        color = cNaive;
+        transparency = trN;
+    } else if (uUseOctree == 1) {
+        raymarchOctree(ro, rd, color, transparency, steps, impactPosition);
+    } else {
+        raymarch(ro, rd, color, transparency, steps, impactPosition);
+    }
 
     vec3 skyColor = rd.y < 0.0 ? vec3(135, 121, 100) / 255.0 : vec3(103, 159, 201) / 255.0;
 

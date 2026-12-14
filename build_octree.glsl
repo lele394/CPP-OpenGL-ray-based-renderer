@@ -48,8 +48,16 @@ int octreeChunkOffset(int chunkIndex, int octreeNodesPerChunk) {
     return chunkIndex * octreeNodesPerChunk;
 }
 
-// Find most frequent material in a block
-uint getMostFrequentMaterial(int chunkIndex, ivec3 regionMin, int regionSize) {
+// Build one octree node for a region of the voxel buffer.
+// Node encoding (consumed by shader.glsl raymarchOctree):
+//   bits 0-3 : most-frequent material (0 = air, 1..MAX_MATERIAL)
+//   bit  16  : region contains at least one non-air cell
+//   bit  17  : region is fully air (no non-air cells)
+//   bit  18  : region is uniform (all cells share one material)
+// Bits 16-18 are required for correct traversal: "most frequent material"
+// alone is lossy (e.g. a 60%-air chunk would root at material 0 and the
+// raymarcher would skip real geometry inside it).
+uint buildNodeValue(int chunkIndex, ivec3 regionMin, int regionSize) {
     int counts[5] = int[5](0,0,0,0,0);
     int chunkOffset = voxelChunkOffset(chunkIndex);
 
@@ -71,7 +79,19 @@ uint getMostFrequentMaterial(int chunkIndex, ivec3 regionMin, int regionSize) {
         if (counts[i] > counts[maxMat])
             maxMat = i;
 
-    return uint(maxMat);
+    int nonAir = 0;
+    for (int i = 1; i <= MAX_MATERIAL; ++i)
+        nonAir += counts[i];
+    int distinct = 0;
+    for (int i = 0; i <= MAX_MATERIAL; ++i)
+        if (counts[i] > 0)
+            distinct++;
+
+    uint node = uint(maxMat);
+    if (nonAir > 0)    node |= uint(1) << 16; // contains non-air
+    if (nonAir == 0)   node |= uint(1) << 17; // fully air
+    if (distinct == 1) node |= uint(1) << 18; // uniform
+    return node;
 }
 
 // Octree shape parameters, computed in main() (integer-safe log2 of chunkSize)
@@ -92,7 +112,7 @@ void buildOctreeForChunk(ivec3 chunkCoord) {
         for (int z = 0; z < chunkSize; z += step)
         for (int y = 0; y < chunkSize; y += step)
         for (int x = 0; x < chunkSize; x += step) {
-            octreeNodes[writeIndex++] = getMostFrequentMaterial(chunkIndex, ivec3(x,y,z), step);
+            octreeNodes[writeIndex++] = buildNodeValue(chunkIndex, ivec3(x,y,z), step);
         }
     }
 }

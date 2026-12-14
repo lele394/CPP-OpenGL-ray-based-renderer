@@ -1,0 +1,12 @@
+# Renderer settings (read at startup; look for settings.yaml next to the
+# binary first, then in the repo root).
+
+# octree_traversal: true  = raymarch uses the octree (skips empty space,
+#                           fast-paths uniform solid blocks)
+#                      false = naive per-voxel DDA (fallback / reference)
+octree_traversal: false
+
+# debug_compare: true = RENDER_DEBUG 2: pixels where the octree path and the
+#                         naive DDA disagree are drawn magenta (use M to cycle)
+#                       false = off
+debug_compare: false
