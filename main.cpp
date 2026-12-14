@@ -9,9 +9,11 @@
 #include <vector>
 #include <random>
 #include <cstdlib>
+#include <cstdio>
 
 // Screen size
-const int WIDTH = 1280, HEIGHT = 720;
+const int WIDTH_DEFAULT = 1280, HEIGHT_DEFAULT = 720;
+int WIDTH = WIDTH_DEFAULT, HEIGHT = HEIGHT_DEFAULT; // overridden by settings.yaml start_resolution
 // const int WIDTH = 1024, HEIGHT = 1080; // Cool dimension to use to display the world
 
 const int CHUNK_SIZE = 32;
@@ -50,6 +52,10 @@ void markChunkDirty(int cx, int cy, int cz, uint32_t flags = CHUNK_FLAGS_ALL_DIR
 struct Settings {
     bool octreeTraversal = false; // raymarch uses the octree instead of naive DDA
     bool debugCompare = false;    // RENDER_DEBUG 2: flag octree/naive mismatches
+    int resX = 1280;             // start_resolution width
+    int resY = 720;              // start_resolution height
+    bool freezeCamera = false;   // ignore mouse/keyboard camera motion
+    bool debugSteps = false;     // force the step-count view (Down arrow)
 };
 
 static std::string trimStr(const std::string& s) {
@@ -61,6 +67,18 @@ static std::string trimStr(const std::string& s) {
 
 static bool parseBool(const std::string& v) {
     return v == "true" || v == "True" || v == "TRUE" || v == "1" || v == "yes" || v == "on";
+}
+
+// Accepts "1280x720", "1280X720", "1280,720" or "1280 720".
+static bool parseRes(const std::string& v, int& w, int& h) {
+    std::string s = v;
+    for (char& c : s)
+        if (c == 'x' || c == 'X' || c == ',' || c == '\t') c = ' ';
+    int ww = 0, hh = 0;
+    if (sscanf(s.c_str(), "%d %d", &ww, &hh) != 2) return false;
+    if (ww <= 0 || hh <= 0) return false;
+    w = ww; h = hh;
+    return true;
 }
 
 static Settings loadSettings(const std::string& path) {
@@ -77,6 +95,9 @@ static Settings loadSettings(const std::string& path) {
         std::string val = trimStr(line.substr(colon + 1));
         if (key == "octree_traversal") s.octreeTraversal = parseBool(val);
         else if (key == "debug_compare") s.debugCompare = parseBool(val);
+        else if (key == "start_resolution") { int w, h; if (parseRes(val, w, h)) { s.resX = w; s.resY = h; } }
+        else if (key == "freeze_camera") s.freezeCamera = parseBool(val);
+        else if (key == "debug_steps") s.debugSteps = parseBool(val);
     }
     return s;
 }
@@ -259,7 +280,11 @@ int main() {
         }
     }
     std::cout << "settings: octree_traversal=" << (settings.octreeTraversal ? "true" : "false")
-              << " debug_compare=" << (settings.debugCompare ? "true" : "false") << std::endl;
+              << " debug_compare=" << (settings.debugCompare ? "true" : "false")
+              << " start_resolution=" << WIDTH << "x" << HEIGHT
+              << " freeze_camera=" << (settings.freezeCamera ? "true" : "false")
+              << " debug_steps=" << (settings.debugSteps ? "true" : "false") << std::endl;
+    WIDTH = settings.resX; HEIGHT = settings.resY;
 
     glfwInit();
     GLFWwindow* win = glfwCreateWindow(WIDTH, HEIGHT, "ShaderDemo", NULL, NULL);
@@ -294,7 +319,7 @@ int main() {
     int RENDER_DEBUG = settings.debugCompare ? 2 : 0;
     // SVO_DEBUG=1 forces the step-count view (RENDER_DEBUG 1) headlessly;
     // the Down arrow key does the same interactively.
-    if (getenv("SVO_DEBUG") != nullptr) RENDER_DEBUG = 1;
+    if (getenv("SVO_DEBUG") != nullptr || settings.debugSteps) RENDER_DEBUG = 1;
     GLint RENDER_DEBUGLoc = glGetUniformLocation(shader, "RENDER_DEBUG");
     glUniform1i(RENDER_DEBUGLoc, RENDER_DEBUG);
 
@@ -316,7 +341,7 @@ int main() {
     glm::vec2 camRot(0.561, 2.151);
     // SVO_FREEZE_CAM=1 ignores mouse/keyboard camera motion (deterministic
     // headless tests; the cursor otherwise rotates the camera per-run).
-    const bool camFrozen = getenv("SVO_FREEZE_CAM") != nullptr;
+    const bool camFrozen = getenv("SVO_FREEZE_CAM") != nullptr || settings.freezeCamera;
     double lastTime = glfwGetTime();
 
     // Screenshot support: P key saves build/screenshot.ppm; AUTO_SHOT=***
