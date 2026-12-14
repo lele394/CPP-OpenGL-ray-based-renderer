@@ -17,6 +17,12 @@ layout(std430, binding = 1) buffer OctreeData {
     uint octreeNodes[];
 };
 
+// Chunk dirty flags (one uint per chunk): bit 1 = octree dirty.
+// Consumed + cleared here; the CPU copy in main.cpp stays in sync.
+layout(std430, binding = 2) buffer ChunkFlags {
+    uint chunkFlags[];
+};
+
 // Derived constants
 const int MAX_MATERIAL = 4;
 
@@ -68,9 +74,9 @@ uint getMostFrequentMaterial(int chunkIndex, ivec3 regionMin, int regionSize) {
     return uint(maxMat);
 }
 
-// Precompute octree parameters for CHUNK_SIZE=32
-const int levels = int(log2(32));
-const int octreeNodesPerChunk = int( (pow(8, levels+1) - 1) / 7 );
+// Octree shape parameters, computed in main() (integer-safe log2 of chunkSize)
+int levels;
+int octreeNodesPerChunk;
 
 void buildOctreeForChunk(ivec3 chunkCoord) {
     int chunkIndex = worldToChunkIndex(chunkCoord);
@@ -97,5 +103,20 @@ void main() {
     if (any(greaterThanEqual(chunkCoord, worldDim)))
         return;
 
+    // levels = log2(chunkSize), integer-safe; nodes = full octree size for one chunk
+    levels = 0;
+    for (int s = chunkSize; s > 1; s >>= 1) levels++;
+    int totalNodes = 0, nodesAtLevel = 1;
+    for (int l = 0; l <= levels; ++l) { totalNodes += nodesAtLevel; nodesAtLevel *= 8; }
+    octreeNodesPerChunk = totalNodes;
+
+    int chunkIndex = worldToChunkIndex(chunkCoord);
+
+    // Skip chunks whose octree is already clean
+    if ((chunkFlags[chunkIndex] & uint(2)) == 0u)
+        return;
+
     buildOctreeForChunk(chunkCoord);
+
+    chunkFlags[chunkIndex] &= ~uint(2); // octree for this chunk is now clean
 }

@@ -10,6 +10,12 @@ layout(std430, binding = 0) buffer VoxelData {
     Voxel voxels[];
 };
 
+// Chunk dirty flags (one uint per chunk): bit 0 = voxels dirty.
+// Consumed + cleared here; the CPU copy in main.cpp stays in sync.
+layout(std430, binding = 2) buffer ChunkFlags {
+    uint chunkFlags[];
+};
+
 // ====== CONSTANTS ======
 const ivec3 worldDim = ivec3(16, 2, 16);  // in chunks
 const int chunkSize = 32;
@@ -68,6 +74,12 @@ void main() {
     ivec3 chunkCoord = ivec3(gl_WorkGroupID);
     ivec3 localID = ivec3(gl_LocalInvocationID);
 
+    int chunkIndex = chunkCoord.z * worldDim.y * worldDim.x + chunkCoord.y * worldDim.x + chunkCoord.x;
+
+    // Skip chunks whose voxel data is already clean
+    if ((chunkFlags[chunkIndex] & uint(1)) == 0u)
+        return;
+
     // Each thread covers multiple sub-blocks
     for (int ox = 0; ox < chunkSize; ox += 8)
     for (int oy = 0; oy < chunkSize; oy += 8)
@@ -105,4 +117,8 @@ void main() {
 
         voxels[globalIndex].material = material;
     }
+
+    // Voxel data for this chunk is now clean (thread 0 writes the shared word)
+    if (gl_LocalInvocationIndex == 0u)
+        chunkFlags[chunkIndex] &= ~uint(1);
 }

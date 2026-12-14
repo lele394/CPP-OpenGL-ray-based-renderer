@@ -2,6 +2,7 @@
 #include <GLFW/glfw3.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -18,6 +19,28 @@ const glm::ivec3 WORLD_DIM = glm::ivec3(16, 2, 16);  // Wx, Wy, Wz
 const size_t CHUNK_VOXELS = CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE;
 const size_t TOTAL_CHUNKS = WORLD_DIM.x * WORLD_DIM.y * WORLD_DIM.z;
 const size_t TOTAL_VOXELS = TOTAL_CHUNKS * CHUNK_VOXELS;
+
+// ===== Chunk dirty-flag system =====
+// One uint per chunk, mirrored on the GPU in the ChunkFlags SSBO (binding = 2).
+// Bits: 1 = voxel data dirty (regenerate chunk), 2 = octree dirty (rebuild nodes).
+// The compute shaders consume + clear their own chunk's bits; the CPU copy stays
+// authoritative and is the entry point for the future chunk-editing API.
+const uint32_t CHUNK_FLAG_VOXELS_DIRTY = 1u << 0;
+const uint32_t CHUNK_FLAG_OCTREE_DIRTY = 1u << 1;
+const uint32_t CHUNK_FLAGS_ALL_DIRTY = CHUNK_FLAG_VOXELS_DIRTY | CHUNK_FLAG_OCTREE_DIRTY;
+
+std::vector<uint32_t> chunkFlags; // CPU mirror of the GPU flags buffer
+GLuint flagsSSBO = 0;             // GPU mirror (SSBO binding point 2)
+
+// Mark a chunk's data dirty. Call this whenever voxel data changes (future
+// chunk editing); re-dispatch the relevant compute shaders afterwards -- they
+// skip clean chunks and clear their own bits on the GPU.
+void markChunkDirty(int cx, int cy, int cz, uint32_t flags = CHUNK_FLAGS_ALL_DIRTY) {
+    int idx = cz * WORLD_DIM.y * WORLD_DIM.x + cy * WORLD_DIM.x + cx;
+    chunkFlags[idx] |= flags;
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, flagsSSBO);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, idx * sizeof(uint32_t), sizeof(uint32_t), &chunkFlags[idx]);
+}
 
 
 
@@ -231,13 +254,22 @@ int main() {
     glGenBuffers(1, &octreeSSBO);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, octreeSSBO);
     
-    int levels = (int)std::log2(CHUNK_SIZE);
+    int levels = 0;
+    for (int s = CHUNK_SIZE; s > 1; s >>= 1) levels++; // log2(CHUNK_SIZE), integer-safe
     size_t octree_nodes_per_chunk = (std::pow(8, levels + 1) - 1) / 7;
     size_t per_chunk_octree_size = octree_nodes_per_chunk * sizeof(uint32_t);    
     size_t total_octree_size = TOTAL_CHUNKS * per_chunk_octree_size;
 
     glBufferData(GL_SHADER_STORAGE_BUFFER, total_octree_size, nullptr, GL_DYNAMIC_DRAW);
-    
+
+    // ===== Chunk dirty flags (SSBO binding = 2) =====
+    // Start with every chunk fully dirty so the first dispatch generates everything.
+    chunkFlags.assign(TOTAL_CHUNKS, CHUNK_FLAGS_ALL_DIRTY);
+    glGenBuffers(1, &flagsSSBO);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, flagsSSBO);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, TOTAL_CHUNKS * sizeof(uint32_t), chunkFlags.data(), GL_DYNAMIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, flagsSSBO);
+
     bool LoadFromFile = false;
     // ===== Voxel creation =====
     if (LoadFromFile) {
@@ -267,6 +299,10 @@ int main() {
     
         glDispatchCompute(WORLD_DIM.x, WORLD_DIM.y, WORLD_DIM.z);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // Both compute shaders consumed + cleared their chunk's flags on the GPU;
+        // mirror that state on the CPU so markChunkDirty() starts from clean.
+        std::fill(chunkFlags.begin(), chunkFlags.end(), 0u);
     }
     
     std::cout << "Voxel buffer size:   " << total_voxel_size << " bytes" << std::endl;
