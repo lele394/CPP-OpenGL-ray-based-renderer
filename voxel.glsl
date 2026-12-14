@@ -18,7 +18,7 @@ layout(std430, binding = 2) buffer ChunkFlags {
 
 // ====== CONSTANTS ======
 const ivec3 worldDim = ivec3(16, 2, 16);  // in chunks
-const int chunkSize = 32;
+uniform int chunkSize; // set from main.cpp (settings.yaml: chunk_size)
 
 const float oceanLevel = 32.0;
 const float scale = 80.0;

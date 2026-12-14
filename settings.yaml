@@ -24,3 +24,15 @@ freeze_camera: false
 #                    (same as holding the Down arrow; env SVO_DEBUG=1 also works)
 #              false = normal rendering
 debug_steps: false
+
+# chunk_size: voxels per chunk edge. MUST be a power of two (2..256);
+#             the octree levels = log2(chunk_size), so non-powers are rejected.
+#             Smaller chunks => more octree levels overhead per step but finer
+#             empty-space skipping; bigger chunks => coarser nodes, deeper levels.
+#             Default 32.
+chunk_size: 32
+
+# headless: true = create the window hidden (run in the background without
+#                   popping up; env SVO_HEADLESS=1 also works)
+#           false = normal windowed mode
+headless: false

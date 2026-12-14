@@ -333,6 +333,16 @@ bool raymarchOctree(vec3 ro, vec3 rd, out vec3 accumulatedColor, out float trans
 
     ivec3 worldSize = worldDim * chunkSize;
 
+    // Leaf-level node layout: perAxis nodes per axis at the leaf level == chunkSize;
+    // leafOffset = start of the leaf level within a chunk's node array.
+    int leafAxis = chunkSize;
+    int leafOffset = 0, paAcc = 1;
+    for (int l = 0; l < levels; ++l) { leafOffset += paAcc * paAcc * paAcc; paAcc *= 2; }
+
+    // Root-node air cache, one entry per chunk visit (empty-space skip).
+    int lastChunk = -1;
+    bool lastRootAir = false;
+
     for (int i = 0; i < MAX_STEPS; ++i) {
         ivec3 ipos = ivec3(pos);
         float t = min(min(sideDist.x, sideDist.y), sideDist.z);
@@ -349,58 +359,47 @@ bool raymarchOctree(vec3 ro, vec3 rd, out vec3 accumulatedColor, out float trans
             int chunkIndex = chunkCoord.z * worldDim.y * worldDim.x + chunkCoord.y * worldDim.x + chunkCoord.x;
             int base = chunkIndex * nodesPerChunk;
 
-            // Descend root -> leaf, skipping/jumping as the node encoding allows.
-            int size = chunkSize;      // edge length of the current node
-            int levelOffset = 0;       // offset of current level within the chunk
-            int perAxis = 1;           // nodes per axis at the current level
-            int nodeIdx = base;        // root node
-            bool acted = false;
+            // Root node of the chunk, cached per chunk visit: an entirely-air
+            // chunk is jumped in one shot (the empty-space skip).
+            if (chunkIndex != lastChunk) {
+                lastChunk = chunkIndex;
+                lastRootAir = ((octreeNodes[base] >> 17u) & 1u) != 0u;
+            }
 
-            for (int d = 0; d <= levels && !acted; ++d) {
+            if (lastRootAir) {
+                // Jump past this chunk's AABB in one shot: advance to the
+                // first face the ray crosses, then rebuild the DDA state.
+                vec3 mn = vec3(chunkCoord) * float(chunkSize);
+                vec3 mx = mn + float(chunkSize);
+                float tExit = 1e30;
+                if (rd.x > 0.0) tExit = min(tExit, (mx.x - ro.x) / rd.x);
+                else if (rd.x < 0.0) tExit = min(tExit, (mn.x - ro.x) / rd.x);
+                if (rd.y > 0.0) tExit = min(tExit, (mx.y - ro.y) / rd.y);
+                else if (rd.y < 0.0) tExit = min(tExit, (mn.y - ro.y) / rd.y);
+                if (rd.z > 0.0) tExit = min(tExit, (mx.z - ro.z) / rd.z);
+                else if (rd.z < 0.0) tExit = min(tExit, (mn.z - ro.z) / rd.z);
+
+                pos = floor(ro + rd * (tExit + 0.01)); // eps must exceed fp rounding at world coords ~512
+                // Re-base the travel clock: the ray enters the first cell
+                // after the jump at tExit, so water travel computed as
+                // (t - last_t) stays exact instead of spanning the jump.
+                jumpT = tExit;
+                sideDist.x = (rd.x > 0.0) ? (pos.x + 1.0 - ro.x) * deltaDist.x : (ro.x - pos.x) * deltaDist.x;
+                sideDist.y = (rd.y > 0.0) ? (pos.y + 1.0 - ro.y) * deltaDist.y : (ro.y - pos.y) * deltaDist.y;
+                sideDist.z = (rd.z > 0.0) ? (pos.z + 1.0 - ro.z) * deltaDist.z : (ro.z - pos.z) * deltaDist.z;
+                jumped = true;
+            } else {
+                // Leaf node of the current cell: exact per-cell semantics,
+                // identical math to raymarch()'s opacity handling.
+                int nodeIdx = base + leafOffset
+                            + local.z * leafAxis * leafAxis
+                            + local.y * leafAxis
+                            + local.x;
                 uint node = octreeNodes[nodeIdx];
                 bool isAir = ((node >> 17u) & 1u) != 0u;
-                bool isUniform = ((node >> 18u) & 1u) != 0u;
                 uint mat = node & 0xFu;
 
-                if (isAir) {
-                    if (size > 1) {
-                        // Jump past this node's AABB in one shot: advance to the
-                        // first face the ray crosses, then rebuild the DDA state.
-                        vec3 mn = vec3(chunkCoord) * float(chunkSize) + vec3(local / size) * float(size);
-                        vec3 mx = mn + float(size);
-                        float tExit = 1e30;
-                        if (rd.x > 0.0) tExit = min(tExit, (mx.x - ro.x) / rd.x);
-                        else if (rd.x < 0.0) tExit = min(tExit, (mn.x - ro.x) / rd.x);
-                        if (rd.y > 0.0) tExit = min(tExit, (mx.y - ro.y) / rd.y);
-                        else if (rd.y < 0.0) tExit = min(tExit, (mn.y - ro.y) / rd.y);
-                        if (rd.z > 0.0) tExit = min(tExit, (mx.z - ro.z) / rd.z);
-                        else if (rd.z < 0.0) tExit = min(tExit, (mn.z - ro.z) / rd.z);
-
-                        pos = floor(ro + rd * (tExit + 0.0001));
-                        // Re-base the travel clock: the ray enters the first cell
-                        // after the jump at tExit, so water travel computed as
-                        // (t - last_t) stays exact instead of spanning the jump.
-                        jumpT = tExit;
-                        sideDist.x = (rd.x > 0.0) ? (pos.x + 1.0 - ro.x) * deltaDist.x : (ro.x - pos.x) * deltaDist.x;
-                        sideDist.y = (rd.y > 0.0) ? (pos.y + 1.0 - ro.y) * deltaDist.y : (ro.y - pos.y) * deltaDist.y;
-                        sideDist.z = (rd.z > 0.0) ? (pos.z + 1.0 - ro.z) * deltaDist.z : (ro.z - pos.z) * deltaDist.z;
-                        jumped = true;
-                    }
-                    acted = true; // air holds nothing: leaf air falls through to the normal step
-                } else if (isUniform && mat >= 1u && mat <= 3u) {
-                    // Uniform opaque node: the ray must hit its entry cell.
-                    vec3 mn = vec3(chunkCoord) * float(chunkSize) + vec3(local / size) * float(size);
-                    vec3 mx = mn + float(size);
-                    float tEntry = max(slabTNear(ro, rd, mn, mx), tStart);
-                    vec3 entryPos = floor(ro + rd * (tEntry + 0.0001));
-                    Material m = getVoxelMaterial(mat);
-                    accumulatedColor += transparency * m.color;
-                    transparency = 0.0;
-                    steps = i;
-                    impactPosition = entryPos;
-                    return true;
-                } else if (size == 1) {
-                    // Leaf: exact per-cell check, identical math to raymarch().
+                if (!isAir) {
                     Material m = getVoxelMaterial(mat);
                     float opacity = m.opacity;
                     vec3 col = m.color;
@@ -423,17 +422,6 @@ bool raymarchOctree(vec3 ro, vec3 rd, out vec3 accumulatedColor, out float trans
                         impactPosition = pos;
                         return true;
                     }
-                    acted = true;
-                } else {
-                    // Descend to the child containing this cell.
-                    int childSize = size / 2;
-                    ivec3 cc = local / childSize; // child coords, per axis
-                    int pa2 = perAxis * 2;
-                    nodeIdx = base + levelOffset + perAxis * perAxis * perAxis
-                            + cc.z * pa2 * pa2 + cc.y * pa2 + cc.x;
-                    levelOffset += perAxis * perAxis * perAxis;
-                    perAxis = pa2;
-                    size = childSize;
                 }
             }
         }

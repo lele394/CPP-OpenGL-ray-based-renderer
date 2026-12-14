@@ -16,10 +16,10 @@ const int WIDTH_DEFAULT = 1280, HEIGHT_DEFAULT = 720;
 int WIDTH = WIDTH_DEFAULT, HEIGHT = HEIGHT_DEFAULT; // overridden by settings.yaml start_resolution
 // const int WIDTH = 1024, HEIGHT = 1080; // Cool dimension to use to display the world
 
-const int CHUNK_SIZE = 32;
+int CHUNK_SIZE = 32; // settings.yaml: chunk_size (power of two); buffers sized from this at runtime
 const glm::ivec3 WORLD_DIM = glm::ivec3(16, 2, 16);  // Wx, Wy, Wz
 
-const size_t CHUNK_VOXELS = CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE;
+size_t CHUNK_VOXELS = (size_t)CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE;
 const size_t TOTAL_CHUNKS = WORLD_DIM.x * WORLD_DIM.y * WORLD_DIM.z;
 const size_t TOTAL_VOXELS = TOTAL_CHUNKS * CHUNK_VOXELS;
 
@@ -54,8 +54,10 @@ struct Settings {
     bool debugCompare = false;    // RENDER_DEBUG 2: flag octree/naive mismatches
     int resX = 1280;             // start_resolution width
     int resY = 720;              // start_resolution height
+    int chunkSize = 32;          // voxels per chunk edge (power of two)
     bool freezeCamera = false;   // ignore mouse/keyboard camera motion
     bool debugSteps = false;     // force the step-count view (Down arrow)
+    bool headless = false;       // don't show the window (env SVO_HEADLESS=1 also works)
 };
 
 static std::string trimStr(const std::string& s) {
@@ -98,6 +100,13 @@ static Settings loadSettings(const std::string& path) {
         else if (key == "start_resolution") { int w, h; if (parseRes(val, w, h)) { s.resX = w; s.resY = h; } }
         else if (key == "freeze_camera") s.freezeCamera = parseBool(val);
         else if (key == "debug_steps") s.debugSteps = parseBool(val);
+        else if (key == "headless") s.headless = parseBool(val);
+        else if (key == "chunk_size") {
+            int cs = atoi(val.c_str());
+            if (cs >= 2 && cs <= 256 && (cs & (cs - 1)) == 0) s.chunkSize = cs;
+            else std::cerr << "[settings] chunk_size must be a power of two in 2..256, got '" << val
+                          << "' -- keeping default\n";
+        }
     }
     return s;
 }
@@ -279,14 +288,22 @@ int main() {
             else std::cerr << "[settings] settings.yaml not found, using defaults\n";
         }
     }
+    WIDTH = settings.resX; HEIGHT = settings.resY;
+    CHUNK_SIZE = settings.chunkSize;
+    CHUNK_VOXELS = (size_t)CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE;
     std::cout << "settings: octree_traversal=" << (settings.octreeTraversal ? "true" : "false")
               << " debug_compare=" << (settings.debugCompare ? "true" : "false")
               << " start_resolution=" << WIDTH << "x" << HEIGHT
               << " freeze_camera=" << (settings.freezeCamera ? "true" : "false")
-              << " debug_steps=" << (settings.debugSteps ? "true" : "false") << std::endl;
-    WIDTH = settings.resX; HEIGHT = settings.resY;
+              << " debug_steps=" << (settings.debugSteps ? "true" : "false")
+              << " headless=" << (settings.headless ? "true" : "false")
+              << " chunk_size=" << CHUNK_SIZE << std::endl;
 
     glfwInit();
+    // headless: create the window hidden so the renderer can run in the
+    // background (still renders every frame; Ctrl-C from the terminal stops it).
+    if (settings.headless || getenv("SVO_HEADLESS") != nullptr)
+        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
     GLFWwindow* win = glfwCreateWindow(WIDTH, HEIGHT, "ShaderDemo", NULL, NULL);
     glfwMakeContextCurrent(win);
     if (!gladLoadGL(glfwGetProcAddress)) {
@@ -339,6 +356,13 @@ int main() {
 
     glm::vec3 camPos(-58.6984, 123.135, -19.7525);
     glm::vec2 camRot(0.561, 2.151);
+    // Headless/test camera override: SVO_CAMPOS="x,y,z", SVO_CAMROT="rx,ry"
+    {
+        const char* cp = getenv("SVO_CAMPOS");
+        if (cp) { float x, y, z; if (sscanf(cp, "%f,%f,%f", &x, &y, &z) == 3) camPos = glm::vec3(x, y, z); }
+        const char* cr = getenv("SVO_CAMROT");
+        if (cr) { float rx, ry; if (sscanf(cr, "%f,%f", &rx, &ry) == 2) camRot = glm::vec2(rx, ry); }
+    }
     // SVO_FREEZE_CAM=1 ignores mouse/keyboard camera motion (deterministic
     // headless tests; the cursor otherwise rotates the camera per-run).
     const bool camFrozen = getenv("SVO_FREEZE_CAM") != nullptr || settings.freezeCamera;
