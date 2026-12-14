@@ -34,7 +34,7 @@ layout(std430, binding = 1) buffer OctreeData {
 
 const ivec3 CHUNK_SIZE = ivec3(32, 32, 32);
 const float MAX_DIST = 10000.0;
-const int MAX_STEPS = 1024;
+uniform int uMaxSteps;
 
 
 
@@ -186,7 +186,7 @@ bool raymarch(vec3 ro, vec3 rd, out vec3 accumulatedColor, out float transparenc
 
     float last_t = tStart;
 
-    for (int i = 0; i < MAX_STEPS; ++i) {
+    for (int i = 0; i < uMaxSteps; ++i) {
         ivec3 ipos = ivec3(pos);
         int idx = worldToIndex3D(ipos);
 
@@ -343,7 +343,7 @@ bool raymarchOctree(vec3 ro, vec3 rd, out vec3 accumulatedColor, out float trans
     int lastChunk = -1;
     bool lastRootAir = false;
 
-    for (int i = 0; i < MAX_STEPS; ++i) {
+    for (int i = 0; i < uMaxSteps; ++i) {
         ivec3 ipos = ivec3(pos);
         float t = min(min(sideDist.x, sideDist.y), sideDist.z);
 
@@ -512,7 +512,7 @@ void main() {
 
     // This displays the number of steps/max steps
     if (RENDER_DEBUG == 1) {
-        finalColor = vec4(float(steps)/MAX_STEPS, float(steps)/MAX_STEPS, float(steps)/MAX_STEPS, 1.0);
+        finalColor = vec4(float(steps)/max(float(uMaxSteps),1.0), float(steps)/max(float(uMaxSteps),1.0), float(steps)/max(float(uMaxSteps),1.0), 1.0);
     }
 
 

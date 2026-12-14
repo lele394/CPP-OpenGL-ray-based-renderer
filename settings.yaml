@@ -36,3 +36,9 @@ chunk_size: 32
 #                   popping up; env SVO_HEADLESS=1 also works)
 #           false = normal windowed mode
 headless: false
+
+# max_steps: ray-march step cap per pixel (1..1000000, default 1024).
+#            Grazing/horizon rays cross the whole 512-wide world box, so a
+#            lower cap trades a little color accuracy on those rays for FPS
+#            (64 measured ~2x the FPS of 1024 on the test view).
+max_steps: 1024

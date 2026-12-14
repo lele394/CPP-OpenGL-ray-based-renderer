@@ -55,6 +55,7 @@ struct Settings {
     int resX = 1280;             // start_resolution width
     int resY = 720;              // start_resolution height
     int chunkSize = 32;          // voxels per chunk edge (power of two)
+    int maxSteps = 1024;         // ray-march step cap (lower = faster, changes grazing-ray colors)
     bool freezeCamera = false;   // ignore mouse/keyboard camera motion
     bool debugSteps = false;     // force the step-count view (Down arrow)
     bool headless = false;       // don't show the window (env SVO_HEADLESS=1 also works)
@@ -101,6 +102,12 @@ static Settings loadSettings(const std::string& path) {
         else if (key == "freeze_camera") s.freezeCamera = parseBool(val);
         else if (key == "debug_steps") s.debugSteps = parseBool(val);
         else if (key == "headless") s.headless = parseBool(val);
+        else if (key == "max_steps") {
+            int v = atoi(val.c_str());
+            if (v >= 1 && v <= 1000000) s.maxSteps = v;
+            else std::cerr << "[settings] max_steps must be 1..1000000, got '" << val
+                          << "'; using " << s.maxSteps << std::endl;
+        }
         else if (key == "chunk_size") {
             int cs = atoi(val.c_str());
             if (cs >= 2 && cs <= 256 && (cs & (cs - 1)) == 0) s.chunkSize = cs;
@@ -297,7 +304,7 @@ int main() {
               << " freeze_camera=" << (settings.freezeCamera ? "true" : "false")
               << " debug_steps=" << (settings.debugSteps ? "true" : "false")
               << " headless=" << ((settings.headless || getenv("SVO_HEADLESS") != nullptr) ? "true" : "false")
-              << " chunk_size=" << CHUNK_SIZE << std::endl;
+              << " chunk_size=" << CHUNK_SIZE << " max_steps=" << settings.maxSteps << std::endl;
 
     glfwInit();
     // headless: create the window hidden so the renderer can run in the
@@ -341,6 +348,7 @@ int main() {
     glUniform1i(RENDER_DEBUGLoc, RENDER_DEBUG);
 
     GLint locUseOctree = glGetUniformLocation(shader, "uUseOctree");
+    GLint locMaxSteps = glGetUniformLocation(shader, "uMaxSteps");
     // NOTE: value is set per-frame in the render loop (after glUseProgram);
     // setting it here would target whatever program is bound at this point.
 
@@ -599,6 +607,7 @@ int main() {
         glUniform3f(locCamRot, camRot.x, camRot.y, 0.0);
         glUniform1i(RENDER_DEBUGLoc, RENDER_DEBUG);
         glUniform1i(locUseOctree, settings.octreeTraversal ? 1 : 0);
+        glUniform1i(locMaxSteps, settings.maxSteps);
         glUniform1f(locFOV, 60.0f);
         glDrawArrays(GL_TRIANGLES, 0, 6);
 
