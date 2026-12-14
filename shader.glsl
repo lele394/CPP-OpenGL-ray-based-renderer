@@ -182,6 +182,7 @@ bool raymarch(vec3 ro, vec3 rd, out vec3 accumulatedColor, out float transparenc
 
     accumulatedColor = vec3(0.0);
     transparency = 1.0;
+    steps = 0; // rays exhausting MAX_STEPS must not show garbage in the step view
 
     float last_t = tStart;
 
@@ -318,6 +319,7 @@ bool raymarchOctree(vec3 ro, vec3 rd, out vec3 accumulatedColor, out float trans
 
     accumulatedColor = vec3(0.0);
     transparency = 1.0;
+    steps = 0; // rays exhausting MAX_STEPS must not show garbage in the step view
 
     float last_t = tStart;
     float jumpT = 0.0; // t of the last air-node jump exit (re-bases the travel clock)

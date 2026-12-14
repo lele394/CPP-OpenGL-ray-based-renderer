@@ -292,11 +292,15 @@ int main() {
 
     // Visual debug cycler
     int RENDER_DEBUG = settings.debugCompare ? 2 : 0;
+    // SVO_DEBUG=1 forces the step-count view (RENDER_DEBUG 1) headlessly;
+    // the Down arrow key does the same interactively.
+    if (getenv("SVO_DEBUG") != nullptr) RENDER_DEBUG = 1;
     GLint RENDER_DEBUGLoc = glGetUniformLocation(shader, "RENDER_DEBUG");
     glUniform1i(RENDER_DEBUGLoc, RENDER_DEBUG);
 
     GLint locUseOctree = glGetUniformLocation(shader, "uUseOctree");
-    glUniform1i(locUseOctree, settings.octreeTraversal ? 1 : 0);
+    // NOTE: value is set per-frame in the render loop (after glUseProgram);
+    // setting it here would target whatever program is bound at this point.
 
     glUseProgram(shader); // needed to start assigning values
     glUniform1i(chunkSizeLoc, CHUNK_SIZE);
@@ -545,6 +549,7 @@ int main() {
         glUniform3f(locCamPos, camPos.x, camPos.y, camPos.z);
         glUniform3f(locCamRot, camRot.x, camRot.y, 0.0);
         glUniform1i(RENDER_DEBUGLoc, RENDER_DEBUG);
+        glUniform1i(locUseOctree, settings.octreeTraversal ? 1 : 0);
         glUniform1f(locFOV, 60.0f);
         glDrawArrays(GL_TRIANGLES, 0, 6);
 
