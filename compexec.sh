@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Previous build cleanup
 rm -rf build
 rm -rf shaders
