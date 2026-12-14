@@ -296,7 +296,7 @@ int main() {
               << " start_resolution=" << WIDTH << "x" << HEIGHT
               << " freeze_camera=" << (settings.freezeCamera ? "true" : "false")
               << " debug_steps=" << (settings.debugSteps ? "true" : "false")
-              << " headless=" << (settings.headless ? "true" : "false")
+              << " headless=" << ((settings.headless || getenv("SVO_HEADLESS") != nullptr) ? "true" : "false")
               << " chunk_size=" << CHUNK_SIZE << std::endl;
 
     glfwInit();
